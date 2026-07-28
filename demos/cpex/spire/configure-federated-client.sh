@@ -1,29 +1,22 @@
 #!/usr/bin/env bash
-# Bind an existing Keycloak client to SPIFFE federated client authentication, so
-# a workload authenticates with its JWT-SVID instead of a client secret.
+# Create (or update) a DEDICATED Keycloak client for the calling agent's
+# workload identity, authenticated by its SPIFFE JWT-SVID instead of a secret.
 #
-# This is the standards-track way an SVID enters OAuth
+# Why a dedicated client and not `hr-copilot`: a Keycloak client has exactly one
+# `clientAuthenticatorType`. `hr-copilot` is the app/user-login client (secret,
+# used by mint-token.sh for password grants), so it must stay secret-based.
+# The workload identity is a separate principal — the agent proving *itself* via
+# its SVID — so it gets its own client (`hr-copilot-agent`) whose authenticator
+# is `federated-jwt` bound to the SPIFFE ID. This is the standards-track shape
 # (draft-ietf-oauth-spiffe-client-auth, profiling RFC 7523 client auth): the
-# workload posts its SVID as `client_assertion` with
-# client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-spiffe;
-# Keycloak validates it against the SPIFFE trust bundle (via the `spiffe` IdP,
-# see setup-spiffe-idp.sh) and resolves WHICH client from the SVID's `sub`.
+# agent posts its SVID as `client_assertion`
+# (type urn:ietf:params:oauth:client-assertion-type:jwt-spiffe); Keycloak
+# validates it against the SPIFFE trust bundle (via the `spiffe` IdP, see
+# setup-spiffe-idp.sh) and resolves WHICH client from the SVID's `sub`.
 #
-# What it sets on the client:
-#   clientAuthenticatorType = federated-jwt   ("Signed JWT - Federated")
-#   attribute jwt.credential.issuer = <spiffe IdP alias>
-#   attribute jwt.credential.sub    = <expected SPIFFE ID>
-# The client's secret is thereby retired ("no more secrets").
-#
-# Verify (SVID aud MUST be exactly the realm issuer, per the draft):
-#   SVID=$(docker compose -f docker-compose.yml -f docker-compose.spire.yml \
-#     exec -T spire-server /opt/spire/bin/spire-server jwt mint \
-#     -spiffeID spiffe://cpex.demo/agent/hr-copilot \
-#     -audience http://localhost:8081/realms/cpex-demo | tr -d '[:space:]')
-#   curl -s -X POST http://localhost:8081/realms/cpex-demo/protocol/openid-connect/token \
-#     -d grant_type=client_credentials \
-#     -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-spiffe \
-#     -d client_assertion="$SVID"
+# The minted base token (azp = this client) is then scoped down to a downstream
+# audience by the gateway's standard v2 exchange (leg 2 of the delegator) — the
+# agent holds no standing downstream entitlement; the gateway brokers it.
 #
 # Idempotent: safe to re-run.
 set -euo pipefail
@@ -33,8 +26,12 @@ REALM="${REALM:-cpex-demo}"
 ADMIN="${ADMIN:-admin}"
 ADMIN_PW="${ADMIN_PW:-admin}"
 IDP_ALIAS="${IDP_ALIAS:-spiffe}"
-CLIENT_ID="${CLIENT_ID:-hr-copilot}"
+CLIENT_ID="${CLIENT_ID:-hr-copilot-agent}"
 EXPECTED_SUB="${EXPECTED_SUB:-spiffe://cpex.demo/agent/hr-copilot}"
+# The gateway client that performs the downstream (leg 2) exchange must be
+# within this client's token audience, or the exchange fails with
+# "Client is not within the token audience". An audience mapper adds it.
+EXCHANGE_CLIENT_AUD="${EXCHANGE_CLIENT_AUD:-praxis-gateway}"
 
 echo "-> obtaining admin token"
 TOKEN=$(curl -sf -X POST "$KC/realms/master/protocol/openid-connect/token" \
@@ -42,23 +39,48 @@ TOKEN=$(curl -sf -X POST "$KC/realms/master/protocol/openid-connect/token" \
   -d username="$ADMIN" -d password="$ADMIN_PW" \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 
-echo "-> binding client '$CLIENT_ID' to federated-jwt (sub=$EXPECTED_SUB)"
+read -r -d '' CLIENT_JSON <<JSON || true
+{
+  "clientId": "$CLIENT_ID",
+  "enabled": true,
+  "protocol": "openid-connect",
+  "publicClient": false,
+  "serviceAccountsEnabled": true,
+  "standardFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "clientAuthenticatorType": "federated-jwt",
+  "attributes": {
+    "jwt.credential.issuer": "$IDP_ALIAS",
+    "jwt.credential.sub": "$EXPECTED_SUB"
+  },
+  "protocolMappers": [
+    {
+      "name": "praxis-gateway-as-audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.client.audience": "$EXCHANGE_CLIENT_AUD",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    }
+  ]
+}
+JSON
+
+# Delete any existing client first, then create fresh. Keycloak's client PUT
+# does not reliably replace protocolMappers, so recreating is the robust way
+# to keep this idempotent AND ensure the audience mapper is present.
 CID=$(curl -sf -H "Authorization: Bearer $TOKEN" \
   "$KC/admin/realms/$REALM/clients?clientId=$CLIENT_ID" \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+  | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d[0]["id"] if d else "")')
+if [ -n "$CID" ]; then
+  echo "-> removing existing client '$CLIENT_ID' before recreate"
+  curl -sf -X DELETE -H "Authorization: Bearer $TOKEN" "$KC/admin/realms/$REALM/clients/$CID"
+fi
 
-# Read-modify-write so we preserve the client's other attributes.
-curl -sf -H "Authorization: Bearer $TOKEN" "$KC/admin/realms/$REALM/clients/$CID" \
-  | IDP_ALIAS="$IDP_ALIAS" EXPECTED_SUB="$EXPECTED_SUB" python3 -c '
-import sys, os, json
-c = json.load(sys.stdin)
-c["clientAuthenticatorType"] = "federated-jwt"
-c.setdefault("attributes", {})
-c["attributes"]["jwt.credential.issuer"] = os.environ["IDP_ALIAS"]
-c["attributes"]["jwt.credential.sub"]    = os.environ["EXPECTED_SUB"]
-json.dump(c, sys.stdout)
-' \
-  | curl -sf -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-      "$KC/admin/realms/$REALM/clients/$CID" -d @-
+echo "-> creating client '$CLIENT_ID' (federated-jwt, sub=$EXPECTED_SUB, aud+=$EXCHANGE_CLIENT_AUD)"
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  "$KC/admin/realms/$REALM/clients" -d "$CLIENT_JSON"
 
-echo "-> done: '$CLIENT_ID' now authenticates by SVID (secret retired)"
+echo "-> done: '$CLIENT_ID' authenticates by SVID; hr-copilot untouched (still secret)"

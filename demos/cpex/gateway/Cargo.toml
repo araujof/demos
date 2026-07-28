@@ -24,7 +24,7 @@ path = "src/main.rs"
 [dependencies]
 # praxis-ai's server (unmodified upstream) — registers the AI filters and
 # exposes `run_server`.
-praxis-ai-proxy = { git = "https://github.com/praxis-proxy/ai", rev = "47a0ffb2784790d14750cb3fa0b29fcd037e9555" }
+praxis-ai-proxy = { git = "https://github.com/praxis-proxy/ai", rev = "9671bca22161b8d487546b66769e283e317d2f10" }
 # Declared only to turn on the cpex/policy engine feature graph-wide.
 praxis-proxy-filter = { version = "0.4.0", features = ["cpex-policy-engine"] }
 clap = { version = "4", features = ["derive"] }

@@ -13,6 +13,9 @@ CPEX/APL (Authorization Policy Logic) stack:
 - multi-source identity (user, agent, and workload JWTs in separate headers,
   each validated by its own identity plugin)
 - RFC 8693 token exchange (Keycloak Standard Token Exchange v2)
+- SPIFFE workload identity: an agent authenticates with its JWT-SVID (RFC 7523
+  `client_assertion`) and the gateway mints a scoped backend token — two-leg
+  delegation, no human user in the loop
 - policy requirements (`require(role.hr)`, `require(team.engineering)`)
 - a policy decision point for relationship-based authorization (Cedar or CEL)
 - on-the-wire body rewriting (`redact(args.ssn)`; the upstream never sees the value)
@@ -188,7 +191,7 @@ PRAXIS_GIT_URL=https://github.com/terylt/praxis.git PRAXIS_GIT_REF=feat/hil_apl 
 
 ## Scenarios
 
-Eleven scenarios cover every feature in the filter. Run any one directly, for
+Twelve scenarios cover every feature in the filter. Run any one directly, for
 example `./scenarios/01-bob-allow.sh`.
 
 | # | Scenario | Demonstrates |
@@ -204,11 +207,13 @@ example `./scenarios/01-bob-allow.sh`.
 | 09 | Eve taints a session id, Bob reuses the same id | Cross-principal isolation: Bob's reuse is a different bucket and is allowed |
 | 10 | Bob adjusts compensation by ≤ $10k | Below the threshold: `adjust_compensation` applies immediately, no approval |
 | 11 | Bob adjusts compensation by > $10k | Human-in-the-loop: the gateway suspends with `-32120`, Alice approves out-of-band (CIBA), then it applies |
+| 12 | The agent calls `get_directory` with only its SPIFFE JWT-SVID | Workload identity: the route authenticates purely by the SVID; two-leg delegation mints a `workday-api` token. No human user. |
 
 Scenarios 10 and 11 exercise the human-in-the-loop flow described in
 [Human-in-the-loop: manager approval](#human-in-the-loop-manager-approval)
 below. Scenario 11 needs the full stack (Keycloak CIBA plus the auth-channel UI);
-`restart.sh` brings it all up.
+`restart.sh` brings it all up. Scenario 12 needs the SPIRE layer described in
+[Workload identity: the agent acts as itself](#workload-identity-the-agent-acts-as-itself).
 
 ## Alternative: CEL instead of Cedar
 
@@ -413,6 +418,125 @@ deny / redact paths.
 - **Fork requirement.** The `policy`-filter elicitation changes live on the
   `feat/hil_apl` branch. See [Configuring the gateway / praxis source](#configuring-the-gateway--praxis-source).
 
+## Workload identity: the agent acts as itself
+
+Scenarios 01–11 all carry a **human**: the caller sends the user's `X-User-Token`
+and the client's `Authorization`, and identity resolves a person. But an agent
+often acts on **its own** authority — a scheduled sync, a background task, a
+service-to-service call with no user present. Scenario 12 is that case: the agent
+authenticates as a **workload**, and there is no human in the request at all.
+
+The agent presents a single credential — its **SPIFFE JWT-SVID** in the
+`X-Workload-Token` header — to the `get_directory` route:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.spire.yml up -d
+./spire/setup-spiffe-idp.sh          # register the SPIFFE IdP in Keycloak
+./spire/configure-federated-client.sh # the hr-copilot-agent federated client
+./scenarios/12-agent-workload.sh     # 200, upstream sees a workday-api token
+```
+
+Two things make this route different from the user routes:
+
+**It authenticates purely by the SVID.** The `get_directory` route sets
+`authentication: replace_inherited` with a single `jwt-workload` step, so it does
+**not** inherit the global user/client resolvers. No `X-User-Token`, no
+`Authorization` — the agent's own identity is the whole story. This is
+**route-scoped identity**: identity can be applied globally, by tag, per entity,
+or per route, and a route can *replace* the inherited stack rather than add to it.
+
+**Delegation runs in two legs.** Keycloak accepts a SPIFFE SVID only as an
+RFC 7523 `client_assertion` — never as a token-exchange `subject_token`. So
+`delegate(..., subject: caller_workload)` does two internal calls:
+
+```text
+leg 1  SVID  --client_assertion (…:jwt-spiffe)-->  Keycloak   base token
+             grant_type=client_credentials                    (azp=hr-copilot-agent)
+leg 2  base  --RFC 8693 token-exchange----------->  Keycloak   workday-api token
+             subject_token=<base>, audience=workday-api        (aud=workday-api)
+```
+
+The agent never holds a standing entitlement to `workday-api`; the gateway mints
+one, scoped, on demand. The SVID proves *who the agent is*; the two legs turn that
+proof into a *scoped, audience-bound* credential the backend will accept.
+
+> **The SVID is a JWT, but not an IdP token.** It is ES256-signed by SPIRE and
+> verifies against the SPIRE JWKS, not Keycloak's. That is exactly why it can't be
+> a `subject_token` and must be exchanged (leg 1) for a Keycloak-issued token
+> first. See the CPEX [Identity & Delegation](https://github.com/terylt/contextforge-plugins-framework/blob/main/docs/content/docs/identity-delegation.md)
+> cookbook for the recipe and the SVID-vs-token distinction.
+
+### Starting and configuring SPIRE + Keycloak
+
+Scenario 12 needs a SPIRE trust domain and a one-time Keycloak setup on top of the
+base demo. Three steps, each idempotent and re-runnable:
+
+**1. Start SPIRE** — a second compose file layered on the base one. It adds two
+containers: `spire-server` (the SVID authority for trust domain `spiffe://cpex.demo`)
+and `spire-oidc` (SPIRE's OIDC Discovery Provider, which publishes the SVID-signing
+JWKS at `/keys` so Keycloak can verify signatures):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.spire.yml up -d
+```
+
+> **No attestation in the demo.** SVIDs here are minted directly with
+> `spire-server jwt mint -spiffeID … -audience …`, skipping the SPIFFE Workload
+> API's node/workload attestation. That is a demo shortcut — in production the
+> agent would fetch its SVID from the Workload API and never see the signing key.
+
+**2. Register SPIRE as a SPIFFE IdP in Keycloak** — `spire/setup-spiffe-idp.sh`
+creates a native `spiffe` identity provider (Keycloak 26.4+, feature `spiffe:v1`)
+in the `cpex-demo` realm. `providerId` is `spiffe`, **not** `oidc`: the generic
+OIDC broker would validate an exchanged token via the IdP's UserInfo endpoint,
+which SPIRE doesn't serve. The native provider instead verifies the SVID signature
+against the trust bundle it fetches from `bundleEndpoint` (SPIRE's JWKS):
+
+```bash
+./spire/setup-spiffe-idp.sh
+```
+
+| Knob (env var) | Default | Meaning |
+|---|---|---|
+| `TRUST_DOMAIN` | `spiffe://cpex.demo` | the SPIFFE trust domain the IdP accepts |
+| `BUNDLE_ENDPOINT` | `http://spire-oidc:8443/keys` | JWKS URL **as reached from the Keycloak container** (compose DNS), not the host |
+
+**3. Create the agent's federated client** — `spire/configure-federated-client.sh`
+creates a dedicated `hr-copilot-agent` client whose authenticator is `federated-jwt`
+bound to the SVID's `sub`. It is separate from `hr-copilot` (the secret-based
+app-login client) because a Keycloak client has exactly one authenticator type; the
+workload is a distinct principal proving *itself* via its SVID. The script also
+attaches an `oidc-audience-mapper` so the gateway's exchange client (`praxis-gateway`)
+sits within the minted token's audience — without it, leg 2 fails with *"Client is
+not within the token audience"*:
+
+```bash
+./spire/configure-federated-client.sh
+```
+
+| Knob (env var) | Default | Meaning |
+|---|---|---|
+| `CLIENT_ID` | `hr-copilot-agent` | the workload's dedicated client |
+| `EXPECTED_SUB` | `spiffe://cpex.demo/agent/hr-copilot` | the SVID `sub` that resolves to this client |
+| `EXCHANGE_CLIENT_AUD` | `praxis-gateway` | the leg-2 exchange client added to the audience |
+
+**Sanity-check without the gateway.** `spire/verify-svid-flow.sh` runs the whole
+chain in three curl calls — mint SVID → `client_assertion` for the base token →
+v2 exchange to a `workday-api` token — printing the decoded claims at each hop. It
+needs only steps 1–3 above (no gateway), so it's the fastest way to confirm the
+Keycloak setup is right before running scenario 12:
+
+```bash
+./spire/verify-svid-flow.sh   # prints sub/aud/azp/scope at each leg, ends "OK: ..."
+```
+
+> **Fork requirement.** The two-leg delegator (`subject: caller_workload` with a
+> `client_assertion` leg) is unreleased — it lives in the CPEX `-identity` repo's
+> `feat/actor_token` branch. Until it publishes, the gateway must build against a
+> local cpex checkout (`gateway/Cargo.toml` `[patch]`). Scenarios 01–11 do not
+> need it. `verify-svid-flow.sh` exercises Keycloak directly, so it works without
+> the fork.
+
 ## Notes
 
 **Step ordering (scenario 07).** Policy steps run in order, and a deny
@@ -437,7 +561,9 @@ the padding, so the wire stays correct. This is documented in the filter source.
 | `keycloak/realm-export.json` | Realm with users, clients, STE v2, and CIBA + the channel SPI |
 | `hr-mcp-server/` | Python mock MCP server (Dockerfile and `server.py`), incl. `adjust_compensation` |
 | `auth-channel/` | CIBA approval UI (`:5001`, "the manager's phone") for Approve / Deny; dev `/pending` + `/approve` API for scripted approval |
-| `scenarios/*.sh` | The eleven scenarios (08/09 session taint, 10/11 manager approval) and `_lib.sh` helpers |
+| `scenarios/*.sh` | The twelve scenarios (08/09 session taint, 10/11 manager approval, 12 workload SVID) and `_lib.sh` helpers |
+| `docker-compose.spire.yml` | Optional SPIRE layer for scenario 12: `spire-server` (mints SVIDs) + `spire-oidc` (JWKS) |
+| `spire/` | SPIFFE setup: `setup-spiffe-idp.sh`, `configure-federated-client.sh`, `verify-svid-flow.sh`, and server/OIDC configs |
 | `mint-token.sh` | Mint a user or client token via Keycloak |
 | `verify-token-exchange.sh` | Check that STE v2 is configured correctly |
 | `walkthrough.sh` | Narrated tour of the core scenarios |
